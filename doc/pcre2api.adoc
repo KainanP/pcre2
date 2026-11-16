@@ -4142,6 +4142,9 @@ special casing rules such as using different lower case Greek sigmas in the
 middle and ends of words (as defined in the Unicode file
 `SpecialCasing.txt`).
 
+Text inserted from the subject is not necessarily valid UTF, for example when const:PCRE2_MATCH_INVALID_UTF is set, or when it comes from before the starting offset, where the subject is not necessarily checked.
+When case forcing, a code unit that is not part of a valid UTF character is copied unchanged, and counts as a character that has no case.
+
 Note that case forcing sequences such as [.repl]`+\U...\E+` do not nest. For example,
 the result of processing [.repl]`\Uaa\LBB\Ecc\E` is [.repl]`AAbbcc`; the final [.repl]`\E` has no
 effect. Note also that the const:PCRE2_ALT_BSUX and const:PCRE2_EXTRA_ALT_BSUX options do
@@ -4364,6 +4367,7 @@ icu_case_callout(PCRE2_SPTR input, PCRE2_SIZE input_len,
 
 The first and second arguments of the case callout function are the Unicode
 string to transform.
+In UTF mode, this string may contain invalid UTF if it was inserted from the subject (see above).
 
 The third and fourth arguments are the output buffer and its capacity.
 

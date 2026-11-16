@@ -647,6 +647,30 @@
 /X(\x{121})Y/ucp,replace=>\U$1<,substitute_extended
     X\x{121}Y
 
+# Case forcing of inserted subject text that is not valid UTF. Code units that
+# are not part of a valid character are copied unchanged, and count as
+# characters with no case.
+
+//match_invalid_utf,substitute_extended,substitute_replacement_only,replace=\U$'
+    a\x{d800}
+    \x{d800}abc
+    a\x{dc00}b
+    \x{d800}\x{d800}\x{dc00}a\x{10428}
+    \x{110000}a
+    \x{d800}a\=replace=\u$'
+    \x{d800}ab\=replace=\l\U$'
+    \x{d800}a\=replace=\u\L$'
+    a\x{d800}\=substitute_case_callout
+    \x{d800}a\=replace=\u$',substitute_case_callout
+    \x{d800}ab\=replace=\l\U$',substitute_case_callout
+    \x{d800}a\=replace=\u\L$',substitute_case_callout
+
+# The same, for text before the start offset, which is not checked.
+
+/b/utf,substitute_extended,substitute_replacement_only,replace=\U$`
+    a\x{d800}b\=offset=2
+    a\x{d800}b\=offset=2,substitute_case_callout
+
 /s/i,ucp
     \x{17f} 
 

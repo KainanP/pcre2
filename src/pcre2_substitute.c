@@ -293,6 +293,78 @@ pessimistic_case_inflation(PCRE2_SIZE len)
   return (len >> 3u) + 10;
 }
 
+#ifdef SUPPORT_UNICODE
+/* Helper to read one character from a UTF string that may be invalid. Text
+inserted from the subject is not necessarily valid UTF: it may have been
+matched with PCRE2_MATCH_INVALID_UTF, or lie before the start offset, where it
+is not checked. A code unit that does not start a complete, valid character is
+returned as a one-code-unit character, and FALSE is returned; the caller must
+copy it unchanged.
+
+Arguments:
+  ptr        points to the character; must be less than end
+  end        end of the string
+  chptr      where to put the character's value
+  lenptr     where to put the character's length in code units
+
+Returns:     TRUE if the character is valid
+*/
+
+static BOOL
+get_char_lenient(PCRE2_SPTR ptr, PCRE2_SPTR end, uint32_t *chptr, unsigned int *lenptr)
+{
+  uint32_t c = *ptr;
+
+  PCRE2_ASSERT(ptr < end);
+
+  *chptr = c;
+  *lenptr = 1;
+
+#if PCRE2_CODE_UNIT_WIDTH == 8
+  if (c < 0x80)
+    return TRUE;
+  if (c < 0xc0 || c >= 0xf8)
+    return FALSE;
+
+  uint32_t extra = PRIV(utf8_table4)[c & 0x3f];
+  if ((PCRE2_SIZE)(end - ptr) <= extra)
+    return FALSE;
+
+  c &= PRIV(utf8_table3)[extra];
+  for (uint32_t i = 1; i <= extra; i++)
+  {
+    if ((ptr[i] & 0xc0) != 0x80)
+      return FALSE;
+    c = (c << 6) | (ptr[i] & 0x3f);
+  }
+
+  /* Reject over-long encodings, surrogates, and values above the maximum. */
+
+  if (c <= (uint32_t)PRIV(utf8_table1)[extra - 1] || (c >= 0xd800 && c <= 0xdfff) ||
+      c > MAX_UTF_CODE_POINT)
+    return FALSE;
+
+  *chptr = c;
+  *lenptr = extra + 1;
+  return TRUE;
+
+#elif PCRE2_CODE_UNIT_WIDTH == 16
+  if ((c & 0xf800) != 0xd800)
+    return TRUE;
+  if ((c & 0xfc00) != 0xd800 || end - ptr < 2 || (ptr[1] & 0xfc00) != 0xdc00)
+    return FALSE;
+
+  *chptr = (((c & 0x3ff) << 10) | (ptr[1] & 0x3ff)) + 0x10000;
+  *lenptr = 2;
+  return TRUE;
+
+#else
+  (void)end;
+  return c < 0xd800 || (c > 0xdfff && c <= MAX_UTF_CODE_POINT);
+#endif
+}
+#endif /* SUPPORT_UNICODE */
+
 /* Case transformation behaviour if no callout is passed. */
 
 static PCRE2_SIZE
@@ -353,11 +425,20 @@ default_substitute_case_callout(PCRE2_SPTR input, PCRE2_SIZE input_len, PCRE2_UC
 
   while (input < input_end)
   {
-    uint32_t ch;
-    GETCHARINCTEST(ch, input);
+    uint32_t ch = *input;
+    unsigned int inlen = 1;
 
 #ifdef SUPPORT_UNICODE
-    if ((utf || ucp) && ch >= 128)
+    BOOL valid = !utf || get_char_lenient(input, input_end, &ch, &inlen);
+#endif
+    input += inlen;
+
+#ifdef SUPPORT_UNICODE
+    if (!valid)
+    {
+      /* A code unit that is not part of a valid character is copied unchanged. */
+    }
+    else if ((utf || ucp) && ch >= 128)
     {
       uint32_t type = UCD_CHARTYPE(ch);
       if (PRIV(ucp_gentype)[type] == ucp_L && type != (next_to_upper ? ucp_Lu : ucp_Ll))
@@ -381,7 +462,7 @@ default_substitute_case_callout(PCRE2_SPTR input, PCRE2_SIZE input_len, PCRE2_UC
     PCRE2_UCHAR temp[6];
     unsigned int chlen;
 #ifdef SUPPORT_UNICODE
-    if (utf)
+    if (utf && valid)
       chlen = PRIV(ord2utf)(ch, temp);
     else
 #endif
@@ -446,7 +527,7 @@ do_case_copy(PCRE2_UCHAR *input_output, PCRE2_SIZE input_len, PCRE2_SIZE output_
   int ch1_to_case;
   int rest_to_case;
 
-#if PCRE2_CODE_UNIT_WIDTH == 32 || !defined(SUPPORT_UNICODE)
+#ifndef SUPPORT_UNICODE
   (void)utf; // Avoid compiler warning.
 #endif
 
@@ -492,17 +573,20 @@ do_case_copy(PCRE2_UCHAR *input_output, PCRE2_SIZE input_len, PCRE2_SIZE output_
   `output`, and hence may be scrambled by the callout. */
 
   PCRE2_UCHAR ch1[6];
-  PCRE2_SIZE ch1_len;
+  PCRE2_SIZE ch1_len = 1;
+  BOOL ch1_valid = TRUE;
+#ifdef SUPPORT_UNICODE
+  if (utf)
   {
-    PCRE2_SPTR ch_end = input;
     uint32_t ch;
+    unsigned int len;
 
-    GETCHARINCTEST(ch, ch_end);
-    (void)ch;
-    PCRE2_ASSERT(ch_end <= input + input_len && ch_end - input <= 6);
-    ch1_len = ch_end - input;
-    memcpy(ch1, input, CU2BYTES(ch1_len));
+    ch1_valid = get_char_lenient(input, input + input_len, &ch, &len);
+    ch1_len = len;
   }
+#endif
+  PCRE2_ASSERT(ch1_len <= input_len);
+  memcpy(ch1, input, CU2BYTES(ch1_len));
 
   PCRE2_SPTR rest = input + ch1_len;
   PCRE2_SIZE rest_len = input_len - ch1_len;
@@ -521,7 +605,12 @@ do_case_copy(PCRE2_UCHAR *input_output, PCRE2_SIZE input_len, PCRE2_SIZE output_
     PCRE2_ASSERT(output_cap >= input_len && input_len >= rest_len);
     PCRE2_SIZE max_ch1_cap = output_cap - rest_len;
 
-    while (TRUE)
+    /* A code unit that is not part of a valid character is not passed to the
+    callout, but left unchanged in place. */
+
+    rc = ch1_len;
+
+    while (ch1_valid)
     {
       rc = substitute_case_callout(ch1, ch1_len, output, ch1_cap, ch1_to_case,
                                    substitute_case_callout_data);
